@@ -1,0 +1,188 @@
+// 🔐 Secure Messaging System Simulation with End-to-End Encryption (E2EE)
+// Language: Node.js
+// Dependencies: express, body-parser, node-fetch
+
+/*
+🌍 Overview
+This is a simple simulation of a secure chat system where:
+- The **server** only stores encrypted messages and public keys. It never sees the actual message content.
+- The **clients** generate their own RSA key pairs, register their public keys, and handle encryption/decryption locally.
+- Messages are encrypted using AES (fast) and the AES key is locked with RSA (secure).
+
+📡 APIs available:
+1) **POST /register**
+   - Registers a user’s public key.
+   - Request: { userId: "alice", publicKeyPem: "-----BEGIN PUBLIC KEY..." }
+   - Response: { success: true, message: "registered" }
+
+2) **POST /send**
+   - Sends an encrypted message.
+   - Request: {
+       from: "alice",
+       to: "bob",
+       payload: { encryptedKey, iv, ciphertext, authTag }
+     }
+   - Response: { success: true, message: "stored" }
+
+3) **GET /messages/:userId**
+   - Retrieves encrypted messages for a user.
+   - Response: { success: true, messages: [ { from, to, payload, receivedAt } ] }
+
+⚠️ Security Notes:
+- Uses RSA 2048-bit keys (demo only, stronger recommended in production).
+- AES-256-GCM provides confidentiality + integrity.
+- The server never handles plaintext — only clients can unlock messages.
+*/
+
+const express = require('express');
+const bodyParser = require('body-parser');
+const crypto = require('crypto');
+
+const app = express();
+app.use(bodyParser.json({ limit: '1mb' }));
+
+// 📦 In-memory storage (replace with DB in real apps)
+const DB = {
+  publicKeys: {}, // userId -> publicKeyPem
+  messages: []    // array of { from, to, payload, receivedAt }
+};
+
+// 🔧 Helper functions for responses
+function jsonSuccess(res, payload) {
+  res.json({ success: true, ...payload });
+}
+function jsonError(res, status, message) {
+  res.status(status).json({ success: false, error: message });
+}
+
+// 📝 Register a user’s public key
+app.post('/register', (req, res) => {
+  const { userId, publicKeyPem } = req.body || {};
+  if (!userId || !publicKeyPem) return jsonError(res, 400, 'userId and publicKeyPem required');
+  DB.publicKeys[userId] = publicKeyPem;
+  jsonSuccess(res, { message: `${userId} registered successfully` });
+});
+
+// 📤 Store an encrypted message
+app.post('/send', (req, res) => {
+  const { from, to, payload } = req.body || {};
+  if (!from || !to || !payload) return jsonError(res, 400, 'from, to and payload required');
+  if (!DB.publicKeys[to]) return jsonError(res, 404, 'recipient not found');
+
+  const { encryptedKey, iv, ciphertext, authTag } = payload;
+  if (!encryptedKey || !iv || !ciphertext || !authTag) return jsonError(res, 400, 'invalid payload');
+
+  DB.messages.push({ from, to, payload, receivedAt: new Date().toISOString() });
+  jsonSuccess(res, { message: 'Message securely stored' });
+});
+
+// 📥 Retrieve encrypted messages for a user
+app.get('/messages/:userId', (req, res) => {
+  const userId = req.params.userId;
+  if (!userId) return jsonError(res, 400, 'userId required');
+
+  const msgs = DB.messages.filter(m => m.to === userId || m.from === userId);
+  jsonSuccess(res, { messages: msgs });
+});
+
+// 🔎 Quick status endpoint
+app.get('/status', (req, res) => {
+  jsonSuccess(res, {
+    message: 'server running',
+    users: Object.keys(DB.publicKeys),
+    totalMessages: DB.messages.length
+  });
+});
+
+// 🚀 Start server
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`✅ Secure Messaging API running at http://localhost:${PORT}`));
+
+// -------------------------------
+// 🎭 Client-side simulation (demo only)
+// -------------------------------
+
+async function generateRsaKeypairPem() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+  return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+function aesGcmEncrypt(plaintext, key) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return { iv: iv.toString('base64'), ciphertext: ciphertext.toString('base64'), authTag: authTag.toString('base64') };
+}
+
+function aesGcmDecrypt(ciphertextB64, ivB64, authTagB64, key) {
+  const iv = Buffer.from(ivB64, 'base64');
+  const ciphertext = Buffer.from(ciphertextB64, 'base64');
+  const authTag = Buffer.from(authTagB64, 'base64');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return plaintext.toString('utf8');
+}
+
+function rsaOaepEncryptKey(keyBuffer, publicKeyPem) {
+  const encrypted = crypto.publicEncrypt({ key: publicKeyPem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING }, keyBuffer);
+  return encrypted.toString('base64');
+}
+
+function rsaOaepDecryptKey(encryptedKeyB64, privateKeyPem) {
+  const encrypted = Buffer.from(encryptedKeyB64, 'base64');
+  return crypto.privateDecrypt({ key: privateKeyPem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING }, encrypted);
+}
+
+const fetch = require('node-fetch');
+
+async function demoChat() {
+  console.log('\n📱 Demo: Alice sends Bob a secret message');
+
+  // Create Alice & Bob’s keypairs
+  const alice = await generateRsaKeypairPem();
+  const bob = await generateRsaKeypairPem();
+
+  // Register them
+  await fetch(`http://localhost:${PORT}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'alice', publicKeyPem: alice.publicKeyPem }) });
+  await fetch(`http://localhost:${PORT}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'bob', publicKeyPem: bob.publicKeyPem }) });
+  console.log('👤 Alice & Bob are registered on the server');
+
+  // Alice writes her secret
+  const message = 'Hey Bob 👋, only you can read this!';
+  const aesKey = crypto.randomBytes(32);
+  const enc = aesGcmEncrypt(message, aesKey);
+  const encryptedKeyForBob = rsaOaepEncryptKey(aesKey, bob.publicKeyPem);
+
+  // Alice sends it
+  const envelope = { from: 'alice', to: 'bob', payload: { encryptedKey: encryptedKeyForBob, ...enc } };
+  const sendResp = await fetch(`http://localhost:${PORT}/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(envelope) });
+  console.log('📤 Alice sent a message:', await sendResp.json());
+
+  // Bob retrieves it
+  const fetchResp = await fetch(`http://localhost:${PORT}/messages/bob`);
+  const fetchJson = await fetchResp.json();
+  console.log('📥 Bob’s inbox (encrypted):', JSON.stringify(fetchJson, null, 2));
+
+  // Bob decrypts
+  for (const m of fetchJson.messages) {
+    if (m.to !== 'bob') continue;
+    const symmetricKey = rsaOaepDecryptKey(m.payload.encryptedKey, bob.privateKeyPem);
+    const plaintext = aesGcmDecrypt(m.payload.ciphertext, m.payload.iv, m.payload.authTag, symmetricKey);
+    console.log(`🔓 Decrypted message from ${m.from}: ${plaintext}`);
+  }
+}
+
+// Run demo if file executed with argument
+if (require.main === module) {
+  if (process.argv[2] === 'demo') {
+    setTimeout(() => demoChat().catch(console.error), 500);
+  }
+}
+
+module.exports = { app, DB, generateRsaKeypairPem, aesGcmEncrypt, aesGcmDecrypt, rsaOaepEncryptKey, rsaOaepDecryptKey };
